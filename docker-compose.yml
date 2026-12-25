@@ -2,33 +2,18 @@ version: '3.8'
 
 services:
   db:
-    image: mysql:8.0
-    container_name: finance_mysql
+    image: postgres:16-alpine
+    container_name: finance_postgres
     restart: always
     environment:
-      MYSQL_ROOT_PASSWORD: root_password_123
-      MYSQL_DATABASE: finance_db
-      MYSQL_USER: finance_user
-      MYSQL_PASSWORD: finance_pass_123
+      POSTGRES_DB: finance_db
+      POSTGRES_USER: finance_user
+      POSTGRES_PASSWORD: finance_pass_123
     ports:
-      - "3306:3306"
+      - "5432:5432"
     volumes:
-      - mysql_data:/var/lib/mysql
+      - pg_data:/var/lib/postgresql/data
       - ./db-init:/docker-entrypoint-initdb.d
-    networks:
-      - finance-network
-
-  phpmyadmin:
-    image: phpmyadmin/phpmyadmin
-    container_name: finance_phpmyadmin
-    restart: always
-    environment:
-      PMA_HOST: db
-      PMA_PORT: 3306
-    ports:
-      - "8081:80"
-    depends_on:
-      - db
     networks:
       - finance-network
 
@@ -41,11 +26,11 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
-      - DB_HOST=db
-      - DB_USER=finance_user
-      - DB_PASSWORD=finance_pass_123
-      - DB_DATABASE=finance_db
-      - DB_PORT=3306
+      - PGHOST=db
+      - PGUSER=finance_user
+      - PGPASSWORD=finance_pass_123
+      - PGDATABASE=finance_db
+      - PGPORT=5432
     volumes:
       - ./backend:/app
       - /app/node_modules
@@ -70,7 +55,7 @@ services:
       - finance-network
 
 volumes:
-  mysql_data:
+  pg_data:
 
 networks:
   finance-network:

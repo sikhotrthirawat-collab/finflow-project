@@ -9,12 +9,20 @@ app.use(cors());
 app.use(express.json());
 
 app.get('/api/version', (req, res) => {
-  res.json({ version: '1.0.3', date: '2026-08-27T15:56:00' });
+  res.json({ version: '1.1.0-pg', date: '2026-12-25T21:10:00' });
 });
 
 // Log requests
 app.use((req, res, next) => {
   console.log(`${req.method} ${req.url}`);
+  next();
+});
+
+// Ensure tables exist if DB wasn't reachable at boot
+app.use('/api', async (req, res, next) => {
+  if (!tablesInitialized && req.path !== '/version') {
+    await initTables();
+  }
   next();
 });
 
@@ -28,39 +36,35 @@ const getUserId = (req) => {
   return parseInt(req.headers['x-user-id'] || '1', 10);
 };
 
-const seedDefaultCategories = async (userId) => {
-  const defaultCategories = [
-    // Income
-    { name: 'เงินเดือน', type: 'income', color: '#10B981', icon: 'salary' },
-    { name: 'ฟรีแลนซ์/งานเสริม', type: 'income', color: '#3B82F6', icon: 'freelance' },
-    { name: 'การลงทุน/ปันผล', type: 'income', color: '#8B5CF6', icon: 'investment' },
-    { name: 'อื่นๆ (รายรับ)', type: 'income', color: '#6B7280', icon: 'other-income' },
-    // Expense
-    { name: 'อาหารและเครื่องดื่ม', type: 'expense', color: '#EF4444', icon: 'food' },
-    { name: 'เดินทาง/น้ำมัน', type: 'expense', color: '#F59E0B', icon: 'transport' },
-    { name: 'ช้อปปิ้ง', type: 'expense', color: '#EC4899', icon: 'shopping' },
-    { name: 'ที่อยู่อาศัย/ค่าเช่า', type: 'expense', color: '#3B82F6', icon: 'housing' },
-    { name: 'สาธารณูปโภค (น้ำ/ไฟ/เน็ต)', type: 'expense', color: '#06B6D4', icon: 'utilities' },
-    { name: 'สุขภาพและยารักษาโรค', type: 'expense', color: '#14B8A6', icon: 'health' },
-    { name: 'ความบันเทิง/พักผ่อน', type: 'expense', color: '#8B5CF6', icon: 'entertainment' },
-    { name: 'อื่นๆ (รายจ่าย)', type: 'expense', color: '#6B7280', icon: 'other-expense' },
-    { name: 'เหลือใช้', type: 'expense', color: '#007aff', icon: 'wallet' }
-  ];
+const DEFAULT_CATEGORIES = [
+  // Income
+  { name: 'เงินเดือน', type: 'income', color: '#10B981', icon: 'salary' },
+  { name: 'ฟรีแลนซ์/งานเสริม', type: 'income', color: '#3B82F6', icon: 'freelance' },
+  { name: 'การลงทุน/ปันผล', type: 'income', color: '#8B5CF6', icon: 'investment' },
+  { name: 'อื่นๆ (รายรับ)', type: 'income', color: '#6B7280', icon: 'other-income' },
+  // Expense
+  { name: 'อาหารและเครื่องดื่ม', type: 'expense', color: '#EF4444', icon: 'food' },
+  { name: 'เดินทาง/น้ำมัน', type: 'expense', color: '#F59E0B', icon: 'transport' },
+  { name: 'ช้อปปิ้ง', type: 'expense', color: '#EC4899', icon: 'shopping' },
+  { name: 'ที่อยู่อาศัย/ค่าเช่า', type: 'expense', color: '#3B82F6', icon: 'housing' },
+  { name: 'สาธารณูปโภค (น้ำ/ไฟ/เน็ต)', type: 'expense', color: '#06B6D4', icon: 'utilities' },
+  { name: 'สุขภาพและยารักษาโรค', type: 'expense', color: '#14B8A6', icon: 'health' },
+  { name: 'ความบันเทิง/พักผ่อน', type: 'expense', color: '#8B5CF6', icon: 'entertainment' },
+  { name: 'อื่นๆ (รายจ่าย)', type: 'expense', color: '#6B7280', icon: 'other-expense' },
+  { name: 'เหลือใช้', type: 'expense', color: '#007aff', icon: 'wallet' },
+];
 
-  for (const cat of defaultCategories) {
-    try {
-      await db.query(
-        'INSERT INTO categories (name, type, color, icon, user_id) VALUES (?, ?, ?, ?, ?)',
-        [cat.name, cat.type, cat.color, cat.icon || 'other', userId]
-      );
-    } catch (err) {
-      // Safe to ignore duplicate category name
-    }
+const seedDefaultCategories = async (userId) => {
+  for (const cat of DEFAULT_CATEGORIES) {
+    await db.query(
+      `INSERT INTO categories (name, type, color, icon, user_id)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id, name, type) DO NOTHING`,
+      [cat.name, cat.type, cat.color, cat.icon || 'other', userId]
+    );
   }
 };
 
-// -------------------------------------------------------------
-// CATEGORIES ENDPOINTS
 // -------------------------------------------------------------
 // AUTH ENDPOINT
 // -------------------------------------------------------------
@@ -70,9 +74,9 @@ app.post('/api/auth/login', async (req, res) => {
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required' });
     }
-    
-    const [rows] = await db.query(
-      'SELECT id, username FROM users WHERE username = ? AND password = ?',
+
+    const { rows } = await db.query(
+      'SELECT id, username FROM users WHERE username = $1 AND password = $2',
       [username.trim().toLowerCase(), password.trim()]
     );
 
@@ -81,9 +85,12 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const user = rows[0];
-    
+
     // Auto-seed categories if they don't have any
-    const [check] = await db.query('SELECT COUNT(*) as count FROM categories WHERE user_id = ?', [user.id]);
+    const { rows: check } = await db.query(
+      'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
+      [user.id]
+    );
     if (check[0].count === 0) {
       await seedDefaultCategories(user.id);
     }
@@ -97,43 +104,53 @@ app.post('/api/auth/login', async (req, res) => {
 // -------------------------------------------------------------
 // USER PROFILE ENDPOINTS
 // -------------------------------------------------------------
-// Get user profile details
 app.get('/api/user/profile', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const [rows] = await db.query(
-      "SELECT id, username, DATE_FORMAT(allowance_start_date, '%Y-%m-%d') AS allowance_start_date, DATE_FORMAT(allowance_target_date, '%Y-%m-%d') AS allowance_target_date FROM users WHERE id = ?",
+    const { rows } = await db.query(
+      `SELECT id, username,
+              TO_CHAR(allowance_start_date, 'YYYY-MM-DD') AS allowance_start_date,
+              TO_CHAR(allowance_target_date, 'YYYY-MM-DD') AS allowance_target_date
+       FROM users WHERE id = $1`,
       [userId]
     );
     if (rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
-    
-    res.json({ 
-      id: rows[0].id, 
-      username: rows[0].username, 
+
+    res.json({
+      id: rows[0].id,
+      username: rows[0].username,
       allowance_start_date: rows[0].allowance_start_date || null,
-      allowance_target_date: rows[0].allowance_target_date || null 
+      allowance_target_date: rows[0].allowance_target_date || null,
     });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Update user profile details (allowance start/target dates)
 app.post('/api/user/profile', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const { allowance_start_date, allowance_target_date } = req.body; // Expects YYYY-MM-DD
-    
+    const { allowance_start_date, allowance_target_date } = req.body;
+
     if (allowance_start_date !== undefined && allowance_target_date !== undefined) {
-      await db.query('UPDATE users SET allowance_start_date = ?, allowance_target_date = ? WHERE id = ?', [allowance_start_date || null, allowance_target_date || null, userId]);
+      await db.query(
+        'UPDATE users SET allowance_start_date = $1, allowance_target_date = $2 WHERE id = $3',
+        [allowance_start_date || null, allowance_target_date || null, userId]
+      );
     } else if (allowance_start_date !== undefined) {
-      await db.query('UPDATE users SET allowance_start_date = ? WHERE id = ?', [allowance_start_date || null, userId]);
+      await db.query(
+        'UPDATE users SET allowance_start_date = $1 WHERE id = $2',
+        [allowance_start_date || null, userId]
+      );
     } else if (allowance_target_date !== undefined) {
-      await db.query('UPDATE users SET allowance_target_date = ? WHERE id = ?', [allowance_target_date || null, userId]);
+      await db.query(
+        'UPDATE users SET allowance_target_date = $1 WHERE id = $2',
+        [allowance_target_date || null, userId]
+      );
     }
-    
+
     res.json({ message: 'Profile updated successfully', allowance_start_date, allowance_target_date });
   } catch (err) {
     handleError(res, err);
@@ -146,21 +163,25 @@ app.post('/api/user/profile', async (req, res) => {
 app.get('/api/categories', async (req, res) => {
   try {
     const userId = getUserId(req);
-    
-    // Check if user has any categories, if not seed them
-    const [check] = await db.query('SELECT COUNT(*) as count FROM categories WHERE user_id = ?', [userId]);
+
+    const { rows: check } = await db.query(
+      'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
+      [userId]
+    );
     if (check[0].count === 0) {
       await seedDefaultCategories(userId);
     }
 
-    const [rows] = await db.query('SELECT * FROM categories WHERE user_id = ? ORDER BY type, name', [userId]);
+    const { rows } = await db.query(
+      'SELECT * FROM categories WHERE user_id = $1 ORDER BY type, name',
+      [userId]
+    );
     res.json(rows);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Add new category
 app.post('/api/categories', async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -168,50 +189,53 @@ app.post('/api/categories', async (req, res) => {
     if (!name || !type) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
-    const [result] = await db.query(
-      'INSERT INTO categories (name, type, color, icon, user_id) VALUES (?, ?, ?, ?, ?)',
+    const { rows } = await db.query(
+      `INSERT INTO categories (name, type, color, icon, user_id)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
       [name, type, color || '#3B82F6', icon || 'other', userId]
     );
-    res.status(201).json({ id: result.insertId, name, type, color, icon });
+    res.status(201).json({ id: rows[0].id, name, type, color, icon });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Delete category
 app.delete('/api/categories/:id', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { id } = req.params;
 
-    // 1. Get the category details first (verify owner)
-    const [cats] = await db.query('SELECT name FROM categories WHERE id = ? AND user_id = ?', [id, userId]);
+    const { rows: cats } = await db.query(
+      'SELECT name FROM categories WHERE id = $1 AND user_id = $2',
+      [id, userId]
+    );
     if (cats.length === 0) {
       return res.status(404).json({ error: 'Category not found' });
     }
     const catName = cats[0].name;
 
-    // 2. Check if there are transactions using this category
-    const [txs] = await db.query('SELECT COUNT(*) as count FROM transactions WHERE category = ? AND user_id = ?', [catName, userId]);
+    const { rows: txs } = await db.query(
+      'SELECT COUNT(*)::int AS count FROM transactions WHERE category = $1 AND user_id = $2',
+      [catName, userId]
+    );
     if (txs[0].count > 0) {
-      return res.status(400).json({ error: 'ไม่สามารถลบหมวดหมู่นี้ได้ เนื่องจากมีรายการธุรกรรมบันทึกไว้ในหมวดหมู่นี้อยู่' });
+      return res.status(400).json({
+        error: 'ไม่สามารถลบหมวดหมู่นี้ได้ เนื่องจากมีรายการธุรกรรมบันทึกไว้ในหมวดหมู่นี้อยู่',
+      });
     }
 
-    // 3. Delete category
-    await db.query('DELETE FROM categories WHERE id = ? AND user_id = ?', [id, userId]);
+    await db.query('DELETE FROM categories WHERE id = $1 AND user_id = $2', [id, userId]);
+    await db.query('DELETE FROM budgets WHERE category = $1 AND user_id = $2', [catName, userId]);
 
-    // 4. Delete any associated budget for this category
-    await db.query('DELETE FROM budgets WHERE category = ? AND user_id = ?', [catName, userId]);
-
-    res.json({ message: 'Category deleted successfully', id: parseInt(id) });
+    res.json({ message: 'Category deleted successfully', id: parseInt(id, 10) });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Update category (name and color) with transactional cascading updates to transactions and budgets
 app.put('/api/categories/:id', async (req, res) => {
-  const connection = await db.getConnection();
+  const client = await db.connect();
   try {
     const userId = getUserId(req);
     const { id } = req.params;
@@ -220,87 +244,92 @@ app.put('/api/categories/:id', async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    await connection.beginTransaction();
+    await client.query('BEGIN');
 
-    // 1. Get the category details first (verify owner)
-    const [cats] = await connection.query('SELECT name FROM categories WHERE id = ? AND user_id = ?', [id, userId]);
+    const { rows: cats } = await client.query(
+      'SELECT name FROM categories WHERE id = $1 AND user_id = $2',
+      [id, userId]
+    );
     if (cats.length === 0) {
-      await connection.rollback();
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Category not found' });
     }
     const oldName = cats[0].name;
     const newName = name.trim();
 
-    // 2. Update category table
-    await connection.query(
-      'UPDATE categories SET name = ?, color = ? WHERE id = ? AND user_id = ?',
+    await client.query(
+      'UPDATE categories SET name = $1, color = $2 WHERE id = $3 AND user_id = $4',
       [newName, color || '#3B82F6', id, userId]
     );
 
-    // 3. Cascade update transaction records and budgets if name changed
     if (oldName !== newName) {
-      await connection.query('UPDATE transactions SET category = ? WHERE category = ? AND user_id = ?', [newName, oldName, userId]);
-      await connection.query('UPDATE budgets SET category = ? WHERE category = ? AND user_id = ?', [newName, oldName, userId]);
+      await client.query(
+        'UPDATE transactions SET category = $1 WHERE category = $2 AND user_id = $3',
+        [newName, oldName, userId]
+      );
+      await client.query(
+        'UPDATE budgets SET category = $1 WHERE category = $2 AND user_id = $3',
+        [newName, oldName, userId]
+      );
     }
 
-    await connection.commit();
-    res.json({ id: parseInt(id), name: newName, color });
+    await client.query('COMMIT');
+    res.json({ id: parseInt(id, 10), name: newName, color });
   } catch (err) {
-    await connection.rollback();
+    await client.query('ROLLBACK').catch(() => {});
     handleError(res, err);
   } finally {
-    connection.release();
+    client.release();
   }
 });
 
 // -------------------------------------------------------------
 // TRANSACTIONS ENDPOINTS
 // -------------------------------------------------------------
-
-// Get all transactions (with optional search/filters)
 app.get('/api/transactions', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { month, startDate, endDate, type, category, search } = req.query;
-    let query = 'SELECT * FROM transactions WHERE user_id = ?';
     const params = [userId];
+    let query = 'SELECT * FROM transactions WHERE user_id = $1';
 
     if (month) {
-      query += ' AND date >= ? AND date <= LAST_DAY(?)';
-      params.push(`${month}-01`, `${month}-01`);
+      params.push(`${month}-01`);
+      const idx = params.length;
+      query += ` AND date >= $${idx}::date AND date < ($${idx}::date + INTERVAL '1 month')`;
     } else {
       if (startDate) {
-        query += ' AND date >= ?';
         params.push(startDate);
+        query += ` AND date >= $${params.length}::date`;
       }
       if (endDate) {
-        query += ' AND date <= ?';
         params.push(endDate);
+        query += ` AND date <= $${params.length}::date`;
       }
     }
     if (type) {
-      query += ' AND type = ?';
       params.push(type);
+      query += ` AND type = $${params.length}`;
     }
     if (category) {
-      query += ' AND category = ?';
       params.push(category);
+      query += ` AND category = $${params.length}`;
     }
     if (search) {
-      query += ' AND (description LIKE ? OR category LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`);
+      params.push(`%${search}%`);
+      const idx = params.length;
+      query += ` AND (description ILIKE $${idx} OR category ILIKE $${idx})`;
     }
 
     query += ' ORDER BY date DESC, id DESC';
 
-    const [rows] = await db.query(query, params);
+    const { rows } = await db.query(query, params);
     res.json(rows);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Add single transaction
 app.post('/api/transactions', async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -308,91 +337,100 @@ app.post('/api/transactions', async (req, res) => {
     if (!date || !type || !category || amount === undefined) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
-    const [result] = await db.query(
-      'INSERT INTO transactions (date, type, category, amount, description, user_id) VALUES (?, ?, ?, ?, ?, ?)',
+    const { rows } = await db.query(
+      `INSERT INTO transactions (date, type, category, amount, description, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id`,
       [date, type, category, amount, description || '', userId]
     );
-    res.status(201).json({ id: result.insertId, date, type, category, amount, description });
+    res.status(201).json({ id: rows[0].id, date, type, category, amount, description });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Add bulk transactions (useful for Excel Import)
 app.post('/api/transactions/bulk', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const transactions = req.body; // Expecting array of { date, type, category, amount, description }
+    const transactions = req.body;
     if (!Array.isArray(transactions) || transactions.length === 0) {
       return res.status(400).json({ error: 'Body must be a non-empty array of transactions' });
     }
 
-    const values = [];
+    const placeholders = [];
+    const flatValues = [];
+    let paramIndex = 1;
+
     for (const tx of transactions) {
       if (!tx.date || !tx.type || !tx.category || tx.amount === undefined) {
         return res.status(400).json({ error: 'Some transactions are missing required fields' });
       }
-      values.push([tx.date, tx.type, tx.category, tx.amount, tx.description || '', userId]);
+      placeholders.push(
+        `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5})`
+      );
+      flatValues.push(tx.date, tx.type, tx.category, tx.amount, tx.description || '', userId);
+      paramIndex += 6;
     }
 
-    const [result] = await db.query(
-      'INSERT INTO transactions (date, type, category, amount, description, user_id) VALUES ?',
-      [values]
+    const result = await db.query(
+      `INSERT INTO transactions (date, type, category, amount, description, user_id)
+       VALUES ${placeholders.join(', ')}`,
+      flatValues
     );
 
-    res.status(201).json({ message: `Successfully imported ${result.affectedRows} transactions` });
+    res.status(201).json({ message: `Successfully imported ${result.rowCount} transactions` });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Update transaction
 app.put('/api/transactions/:id', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { id } = req.params;
     const { date, type, category, amount, description } = req.body;
-    
+
     if (!date || !type || !category || amount === undefined) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    const [result] = await db.query(
-      'UPDATE transactions SET date = ?, type = ?, category = ?, amount = ?, description = ? WHERE id = ? AND user_id = ?',
+    const result = await db.query(
+      `UPDATE transactions
+       SET date = $1, type = $2, category = $3, amount = $4, description = $5
+       WHERE id = $6 AND user_id = $7`,
       [date, type, category, amount, description || '', id, userId]
     );
 
-    if (result.affectedRows === 0) {
+    if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Transaction not found or unauthorized' });
     }
 
-    res.json({ id: parseInt(id), date, type, category, amount, description });
+    res.json({ id: parseInt(id, 10), date, type, category, amount, description });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Delete transaction
 app.delete('/api/transactions/:id', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { id } = req.params;
-    const [result] = await db.query('DELETE FROM transactions WHERE id = ? AND user_id = ?', [id, userId]);
-    if (result.affectedRows === 0) {
+    const result = await db.query(
+      'DELETE FROM transactions WHERE id = $1 AND user_id = $2',
+      [id, userId]
+    );
+    if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Transaction not found or unauthorized' });
     }
-    res.json({ message: 'Transaction deleted successfully', id: parseInt(id) });
+    res.json({ message: 'Transaction deleted successfully', id: parseInt(id, 10) });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-
 // -------------------------------------------------------------
 // BUDGETS ENDPOINTS
 // -------------------------------------------------------------
-
-// Get budgets for a month (e.g. 2026-07)
 app.get('/api/budgets', async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -400,14 +438,16 @@ app.get('/api/budgets', async (req, res) => {
     if (!month) {
       return res.status(400).json({ error: 'Month parameter (YYYY-MM) is required' });
     }
-    const [rows] = await db.query('SELECT * FROM budgets WHERE month = ? AND user_id = ?', [month, userId]);
+    const { rows } = await db.query(
+      'SELECT * FROM budgets WHERE month = $1 AND user_id = $2',
+      [month, userId]
+    );
     res.json(rows);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Set / Update budget
 app.post('/api/budgets', async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -416,11 +456,12 @@ app.post('/api/budgets', async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
-    const [result] = await db.query(
-      `INSERT INTO budgets (category, amount, month, user_id) 
-       VALUES (?, ?, ?, ?) 
-       ON DUPLICATE KEY UPDATE amount = ?`,
-      [category, amount, month, userId, amount]
+    await db.query(
+      `INSERT INTO budgets (category, amount, month, user_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, category, month)
+       DO UPDATE SET amount = EXCLUDED.amount`,
+      [category, amount, month, userId]
     );
 
     res.json({ message: 'Budget set successfully', category, amount, month });
@@ -429,64 +470,66 @@ app.post('/api/budgets', async (req, res) => {
   }
 });
 
-
 // -------------------------------------------------------------
 // SUMMARY / ANALYTICS ENDPOINTS
 // -------------------------------------------------------------
 app.get('/api/summary', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const { month } = req.query; // Expecting YYYY-MM
+    const { month } = req.query;
     if (!month) {
       return res.status(400).json({ error: 'Month parameter (YYYY-MM) is required' });
     }
 
     const startDate = `${month}-01`;
-    const endDate = `${month}-31`;
 
-    // 1. Total income & expense
-    const [totals] = await db.query(
-      `SELECT 
-        SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as totalIncome,
-        SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as totalExpense
-       FROM transactions 
-       WHERE date >= ? AND date <= LAST_DAY(?) AND user_id = ?`,
-      [startDate, startDate, userId]
+    const { rows: totals } = await db.query(
+      `SELECT
+        SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) AS "totalIncome",
+        SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) AS "totalExpense"
+       FROM transactions
+       WHERE date >= $1::date AND date < ($1::date + INTERVAL '1 month') AND user_id = $2`,
+      [startDate, userId]
     );
 
-    // 2. Category breakdown for expenses
-    const [categoryBreakdown] = await db.query(
-      `SELECT category, SUM(amount) as amount, '#6B7280' as color
-       FROM transactions 
-       WHERE date >= ? AND date <= LAST_DAY(?) AND type = 'expense' AND user_id = ?
+    const { rows: categoryBreakdown } = await db.query(
+      `SELECT category, SUM(amount) AS amount, '#6B7280' AS color
+       FROM transactions
+       WHERE date >= $1::date AND date < ($1::date + INTERVAL '1 month') AND type = 'expense' AND user_id = $2
        GROUP BY category`,
-      [startDate, startDate, userId]
+      [startDate, userId]
     );
 
-    // Fetch categories to map colors
-    const [dbCategories] = await db.query("SELECT name, color FROM categories WHERE type = 'expense' AND user_id = ?", [userId]);
+    const { rows: dbCategories } = await db.query(
+      "SELECT name, color FROM categories WHERE type = 'expense' AND user_id = $1",
+      [userId]
+    );
     const colorMap = {};
-    dbCategories.forEach(c => {
+    dbCategories.forEach((c) => {
       colorMap[c.name] = c.color;
     });
 
-    const breakdownWithColors = categoryBreakdown.map(item => ({
+    const breakdownWithColors = categoryBreakdown.map((item) => ({
       ...item,
-      color: colorMap[item.category] || '#6B7280'
+      color: colorMap[item.category] || '#6B7280',
     }));
 
-    // 3. Budgets comparison
-    const [budgets] = await db.query('SELECT category, amount FROM budgets WHERE month = ? AND user_id = ?', [month, userId]);
-    
+    const { rows: budgets } = await db.query(
+      'SELECT category, amount FROM budgets WHERE month = $1 AND user_id = $2',
+      [month, userId]
+    );
+
+    const totalIncome = parseFloat(totals[0].totalIncome || 0);
+    const totalExpense = parseFloat(totals[0].totalExpense || 0);
+
     res.json({
       month,
-      totalIncome: parseFloat(totals[0].totalIncome || 0),
-      totalExpense: parseFloat(totals[0].totalExpense || 0),
-      balance: parseFloat((totals[0].totalIncome || 0) - (totals[0].totalExpense || 0)),
+      totalIncome,
+      totalExpense,
+      balance: totalIncome - totalExpense,
       breakdown: breakdownWithColors,
-      budgets: budgets
+      budgets,
     });
-
   } catch (err) {
     handleError(res, err);
   }
@@ -495,200 +538,141 @@ app.get('/api/summary', async (req, res) => {
 // -------------------------------------------------------------
 // INVESTMENTS ENDPOINTS & DB INIT
 // -------------------------------------------------------------
+let tablesInitialized = false;
+let initPromise = null;
+
 async function initTables() {
-  try {
-    // 0. Create base tables if they don't exist
+  if (tablesInitialized) return;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    try {
     await db.query(`
       CREATE TABLE IF NOT EXISTS categories (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           name VARCHAR(50) NOT NULL,
-          type ENUM('income', 'expense') NOT NULL,
+          type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
           color VARCHAR(7) NOT NULL,
           icon VARCHAR(30) NOT NULL,
-          UNIQUE KEY name_type (name, type)
+          user_id INT DEFAULT 1,
+          UNIQUE (user_id, name, type)
       )
     `);
 
     await db.query(`
       CREATE TABLE IF NOT EXISTS transactions (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           date DATE NOT NULL,
-          type ENUM('income', 'expense') NOT NULL,
+          type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
           category VARCHAR(50) NOT NULL,
           amount DECIMAL(10, 2) NOT NULL,
           description VARCHAR(255),
+          user_id INT DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
 
     await db.query(`
       CREATE TABLE IF NOT EXISTS budgets (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           category VARCHAR(50) NOT NULL,
           amount DECIMAL(10, 2) NOT NULL,
           month VARCHAR(7) NOT NULL,
-          UNIQUE KEY category_month (category, month)
+          user_id INT DEFAULT 1,
+          UNIQUE (user_id, category, month)
       )
     `);
 
-    // Seed default categories
-    await db.query(`
-      INSERT IGNORE INTO categories (name, type, color, icon) VALUES 
-      ('เงินเดือน', 'income', '#10B981', 'salary'),
-      ('ฟรีแลนซ์/งานเสริม', 'income', '#3B82F6', 'freelance'),
-      ('การลงทุน/ปันผล', 'income', '#8B5CF6', 'investment'),
-      ('อื่นๆ (รายรับ)', 'income', '#6B7280', 'other-income'),
-      ('อาหารและเครื่องดื่ม', 'expense', '#EF4444', 'food'),
-      ('เดินทาง/น้ำมัน', 'expense', '#F59E0B', 'transport'),
-      ('ช้อปปิ้ง', 'expense', '#EC4899', 'shopping'),
-      ('ที่อยู่อาศัย/ค่าเช่า', 'expense', '#3B82F6', 'housing'),
-      ('สาธารณูปโภค (น้ำ/ไฟ/เน็ต)', 'expense', '#06B6D4', 'utilities'),
-      ('สุขภาพและยารักษาโรค', 'expense', '#14B8A6', 'health'),
-      ('ความบันเทิง/พักผ่อน', 'expense', '#8B5CF6', 'entertainment'),
-      ('อื่นๆ (รายจ่าย)', 'expense', '#6B7280', 'other-expense')
-    `);
-
-    // 1. Create users table
     await db.query(`
       CREATE TABLE IF NOT EXISTS users (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           username VARCHAR(50) NOT NULL UNIQUE,
-          password VARCHAR(100) NOT NULL
+          password VARCHAR(100) NOT NULL,
+          allowance_start_date DATE DEFAULT NULL,
+          allowance_target_date DATE DEFAULT NULL
       )
     `);
 
-    // 2. Seed default users
     await db.query(`
-      INSERT IGNORE INTO users (id, username, password) VALUES 
+      INSERT INTO users (id, username, password) VALUES
       (1, 'oat', '123'),
       (2, 'beem', '123')
+      ON CONFLICT (username) DO NOTHING
     `);
 
-    try {
-      await db.query(`ALTER TABLE users ADD COLUMN allowance_start_date DATE DEFAULT NULL`);
-      console.log("Column allowance_start_date added to users.");
-    } catch (err) {
-      // ignore
-    }
+    await db.query(`
+      SELECT setval(
+        pg_get_serial_sequence('users', 'id'),
+        COALESCE((SELECT MAX(id) FROM users), 1)
+      )
+    `);
 
-    try {
-      await db.query(`ALTER TABLE users ADD COLUMN allowance_target_date DATE DEFAULT NULL`);
-      console.log("Column allowance_target_date added to users.");
-    } catch (err) {
-      // ignore
-    }
-
-    // 3. Create investments and stock prices tables
     await db.query(`
       CREATE TABLE IF NOT EXISTS investments (
-          id INT AUTO_INCREMENT PRIMARY KEY,
+          id SERIAL PRIMARY KEY,
           date DATE NOT NULL,
           symbol VARCHAR(15) NOT NULL,
-          type ENUM('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW') NOT NULL,
+          type VARCHAR(10) NOT NULL CHECK (type IN ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW')),
           shares DECIMAL(16, 7) NOT NULL,
           price DECIMAL(16, 6) NOT NULL,
           commission DECIMAL(10, 2) DEFAULT 0,
-          notes VARCHAR(255)
+          notes VARCHAR(255),
+          user_id INT DEFAULT 1
       )
     `);
+
     await db.query(`
       CREATE TABLE IF NOT EXISTS stock_prices (
           symbol VARCHAR(15) PRIMARY KEY,
           current_price DECIMAL(16, 6) NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
 
-    // 4. Add user_id column with default 1 (oat) to tables
-    const tablesToMigrate = ['categories', 'budgets', 'transactions', 'investments'];
-    for (const table of tablesToMigrate) {
-      try {
-        await db.query(`ALTER TABLE ${table} ADD COLUMN user_id INT DEFAULT 1`);
-        console.log(`Column user_id added to ${table} successfully.`);
-      } catch (err) {
-        // Safe to ignore if column already exists (Error 1060 / ER_DUP_FIELDNAME)
-        if (err.errno !== 1060 && err.code !== 'ER_DUP_FIELDNAME') {
-          console.error(`Error adding user_id to ${table}:`, err);
-        }
+    // Backfill columns if tables already existed from an older schema
+    const tablesWithUserId = ['categories', 'budgets', 'transactions', 'investments'];
+    for (const table of tablesWithUserId) {
+      await db.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS user_id INT DEFAULT 1`);
+    }
+    await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_start_date DATE DEFAULT NULL');
+    await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_target_date DATE DEFAULT NULL');
+
+    // Seed default categories for default users if empty
+    for (const uid of [1, 2]) {
+      const { rows: check } = await db.query(
+        'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
+        [uid]
+      );
+      if (check[0].count === 0) {
+        await seedDefaultCategories(uid);
       }
     }
 
-    // 5. Update unique constraints in categories
-    try {
-      await db.query('ALTER TABLE categories DROP INDEX name_type');
-      console.log("Index name_type dropped from categories.");
-    } catch (err) {
-      // Safe to ignore if index does not exist (Error 1091 / Can't drop key)
-    }
-    try {
-      await db.query('ALTER TABLE categories DROP INDEX name');
-      console.log("Index name dropped from categories.");
-    } catch (err) {
-      // Safe to ignore
-    }
-    try {
-      await db.query('ALTER TABLE categories ADD UNIQUE KEY user_name_type (user_id, name, type)');
-      console.log("Index user_name_type added to categories.");
-    } catch (err) {
-      // Safe to ignore if duplicate key
-    }
-
-    // 6. Update unique constraints in budgets
-    try {
-      await db.query('ALTER TABLE budgets DROP INDEX category_month');
-      console.log("Index category_month dropped from budgets.");
-    } catch (err) {
-      // Safe to ignore
-    }
-    try {
-      await db.query('ALTER TABLE budgets DROP INDEX unique_month_category');
-      console.log("Index unique_month_category dropped from budgets.");
-    } catch (err) {
-      // Safe to ignore
-    }
-    try {
-      await db.query('ALTER TABLE budgets ADD UNIQUE KEY user_category_month (user_id, category, month)');
-      console.log("Index user_category_month added to budgets.");
-    } catch (err) {
-      // Safe to ignore
-    }
-    
-    // 7. Verify column definitions (original code checks)
-    try {
-      await db.query('ALTER TABLE investments MODIFY COLUMN shares DECIMAL(16, 7) NOT NULL');
-      console.log("Investments shares column verified as DECIMAL(16,7).");
-    } catch (err) {}
-
-    try {
-      await db.query("ALTER TABLE investments MODIFY COLUMN type ENUM('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW') NOT NULL");
-      console.log("Investments type column updated with DEPOSIT/WITHDRAW support.");
-    } catch (err) {}
-
-    try {
-      await db.query('ALTER TABLE investments MODIFY COLUMN price DECIMAL(16, 6) NOT NULL');
-      await db.query('ALTER TABLE stock_prices MODIFY COLUMN current_price DECIMAL(16, 6) NOT NULL');
-      console.log("Investments price columns verified as DECIMAL(16,6).");
-    } catch (err) {}
-
-    console.log("Database migration and tables check completed successfully.");
+    tablesInitialized = true;
+    console.log('PostgreSQL database migration and tables check completed successfully.');
   } catch (err) {
-    console.error("Error during initTables:", err);
+    console.error('Error during initTables:', err);
+  } finally {
+    initPromise = null;
   }
-}
-initTables();
+  })();
 
-// Get all investment transactions
+  return initPromise;
+}
+
 app.get('/api/investments', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const [rows] = await db.query('SELECT * FROM investments WHERE user_id = ? ORDER BY date DESC, id DESC', [userId]);
+    const { rows } = await db.query(
+      'SELECT * FROM investments WHERE user_id = $1 ORDER BY date DESC, id DESC',
+      [userId]
+    );
     res.json(rows);
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Add investment transaction
 app.post('/api/investments', async (req, res) => {
   try {
     const userId = getUserId(req);
@@ -697,52 +681,58 @@ app.post('/api/investments', async (req, res) => {
       return res.status(400).json({ error: 'Missing required fields' });
     }
     const cleanSymbol = symbol.toUpperCase().trim();
-    const [result] = await db.query(
-      'INSERT INTO investments (date, symbol, type, shares, price, commission, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    const { rows } = await db.query(
+      `INSERT INTO investments (date, symbol, type, shares, price, commission, notes, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id`,
       [date, cleanSymbol, type, parseFloat(shares), parseFloat(price), parseFloat(commission || 0), notes || '', userId]
     );
-    
-    // Also insert stock price default if not exists (global catalog)
+
     await db.query(
-      'INSERT IGNORE INTO stock_prices (symbol, current_price) VALUES (?, ?)',
+      `INSERT INTO stock_prices (symbol, current_price)
+       VALUES ($1, $2)
+       ON CONFLICT (symbol) DO NOTHING`,
       [cleanSymbol, parseFloat(price)]
     );
 
-    res.status(201).json({ id: result.insertId, date, symbol: cleanSymbol, type, shares, price, commission, notes });
+    res.status(201).json({ id: rows[0].id, date, symbol: cleanSymbol, type, shares, price, commission, notes });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Delete investment transaction
 app.delete('/api/investments/:id', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { id } = req.params;
-    const [result] = await db.query('DELETE FROM investments WHERE id = ? AND user_id = ?', [id, userId]);
-    if (result.affectedRows === 0) {
+    const result = await db.query(
+      'DELETE FROM investments WHERE id = $1 AND user_id = $2',
+      [id, userId]
+    );
+    if (result.rowCount === 0) {
       return res.status(404).json({ error: 'Transaction not found or unauthorized' });
     }
-    res.json({ message: 'Deleted successfully', id: parseInt(id) });
+    res.json({ message: 'Deleted successfully', id: parseInt(id, 10) });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Delete all transactions of a specific stock symbol (delete holding)
 app.delete('/api/investments/symbol/:symbol', async (req, res) => {
   try {
     const userId = getUserId(req);
     const { symbol } = req.params;
     const cleanSymbol = symbol.toUpperCase().trim();
-    await db.query('DELETE FROM investments WHERE symbol = ? AND user_id = ?', [cleanSymbol, userId]);
+    await db.query(
+      'DELETE FROM investments WHERE symbol = $1 AND user_id = $2',
+      [cleanSymbol, userId]
+    );
     res.json({ message: `Successfully deleted holding for ${cleanSymbol}` });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Update stock current market price
 app.post('/api/investments/prices', async (req, res) => {
   try {
     const { symbol, current_price } = req.body;
@@ -751,8 +741,11 @@ app.post('/api/investments/prices', async (req, res) => {
     }
     const cleanSymbol = symbol.toUpperCase().trim();
     await db.query(
-      'INSERT INTO stock_prices (symbol, current_price) VALUES (?, ?) ON DUPLICATE KEY UPDATE current_price = ?',
-      [cleanSymbol, parseFloat(current_price), parseFloat(current_price)]
+      `INSERT INTO stock_prices (symbol, current_price)
+       VALUES ($1, $2)
+       ON CONFLICT (symbol)
+       DO UPDATE SET current_price = EXCLUDED.current_price, updated_at = CURRENT_TIMESTAMP`,
+      [cleanSymbol, parseFloat(current_price)]
     );
     res.json({ message: 'Stock price updated successfully', symbol: cleanSymbol, current_price });
   } catch (err) {
@@ -760,23 +753,23 @@ app.post('/api/investments/prices', async (req, res) => {
   }
 });
 
-// Get portfolio summary and P&L calculation
 app.get('/api/investments/portfolio', async (req, res) => {
   try {
     const userId = getUserId(req);
-    // 1. Fetch all transactions and current prices
-    const [txs] = await db.query('SELECT * FROM investments WHERE user_id = ? ORDER BY date ASC, id ASC', [userId]);
-    const [prices] = await db.query('SELECT * FROM stock_prices');
-    
+    const { rows: txs } = await db.query(
+      'SELECT * FROM investments WHERE user_id = $1 ORDER BY date ASC, id ASC',
+      [userId]
+    );
+    const { rows: prices } = await db.query('SELECT * FROM stock_prices');
+
     const priceMap = {};
-    prices.forEach(p => {
+    prices.forEach((p) => {
       priceMap[p.symbol] = parseFloat(p.current_price);
     });
 
-    // 2. Process transactions to calculate holdings
     const portfolio = {};
-    
-    txs.forEach(t => {
+
+    txs.forEach((t) => {
       if (t.type === 'DEPOSIT' || t.type === 'WITHDRAW') return;
       const symbol = t.symbol;
       const type = t.type;
@@ -789,10 +782,10 @@ app.get('/api/investments/portfolio', async (req, res) => {
           symbol,
           remainingShares: 0,
           totalBuyShares: 0,
-          totalBuyCost: 0, // includes commission
+          totalBuyCost: 0,
           totalSellShares: 0,
           totalSellRevenue: 0,
-          averageBuyCost: 0
+          averageBuyCost: 0,
         };
       }
 
@@ -800,26 +793,22 @@ app.get('/api/investments/portfolio', async (req, res) => {
       if (type === 'BUY') {
         p.remainingShares += shares;
         p.totalBuyShares += shares;
-        p.totalBuyCost += (shares * price) + comm;
+        p.totalBuyCost += shares * price + comm;
       } else if (type === 'SELL') {
         p.remainingShares -= shares;
         p.totalSellShares += shares;
-        p.totalSellRevenue += (shares * price) - comm;
+        p.totalSellRevenue += shares * price - comm;
       }
     });
 
-    // 3. Finalize calculations for each holding
     const holdings = [];
     let totalInvestedCapital = 0;
     let totalCurrentValue = 0;
 
-    Object.keys(portfolio).forEach(symbol => {
+    Object.keys(portfolio).forEach((symbol) => {
       const p = portfolio[symbol];
-      
-      // Calculate weighted average cost of BUY transactions
-      p.averageBuyCost = p.totalBuyShares > 0 ? (p.totalBuyCost / p.totalBuyShares) : 0;
-      
-      // If we still hold shares
+      p.averageBuyCost = p.totalBuyShares > 0 ? p.totalBuyCost / p.totalBuyShares : 0;
+
       if (p.remainingShares > 0) {
         const currentPrice = priceMap[symbol] !== undefined ? priceMap[symbol] : p.averageBuyCost;
         const investedCapital = p.remainingShares * p.averageBuyCost;
@@ -838,7 +827,7 @@ app.get('/api/investments/portfolio', async (req, res) => {
           investedCapital,
           currentValue,
           profitLoss,
-          profitLossPercent
+          profitLossPercent,
         });
       }
     });
@@ -848,14 +837,22 @@ app.get('/api/investments/portfolio', async (req, res) => {
       totalInvestedCapital,
       totalCurrentValue,
       totalGainLoss: totalCurrentValue - totalInvestedCapital,
-      totalGainLossPercent: totalInvestedCapital > 0 ? ((totalCurrentValue - totalInvestedCapital) / totalInvestedCapital) * 100 : 0
+      totalGainLossPercent:
+        totalInvestedCapital > 0 ? ((totalCurrentValue - totalInvestedCapital) / totalInvestedCapital) * 100 : 0,
     });
   } catch (err) {
     handleError(res, err);
   }
 });
 
-// Start Server
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-});
+async function startServer() {
+  const connected = await db.checkConnection(2, 2000);
+  if (connected) {
+    await initTables();
+  }
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+}
+
+startServer();
