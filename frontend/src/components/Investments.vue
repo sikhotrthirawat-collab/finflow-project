@@ -111,6 +111,52 @@
           </div>
         </div>
 
+        <!-- Cash Transfers Table Card (Deposit / Withdraw) -->
+        <div class="glass-card" style="padding: 1.75rem; border-radius: 24px; border: 1px solid var(--border-color); background: var(--bg-card); box-shadow: var(--shadow-md);">
+          <h3 style="font-family: var(--font-display); font-weight: 700; margin-bottom: 1.25rem; display: flex; align-items: center; gap: 8px;">
+            <span>💰</span> รายการโอนเงินสด (เข้า / ออก)
+          </h3>
+
+          <div class="table-container" v-if="cashTransactions && cashTransactions.length > 0">
+            <table>
+              <thead>
+                <tr>
+                  <th>วันที่ทำรายการ</th>
+                  <th>ประเภท</th>
+                  <th>รายละเอียด</th>
+                  <th style="text-align: right;">จำนวนเงิน (USD)</th>
+                  <th style="text-align: center;">ลบ</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in cashTransactions" :key="t.id">
+                  <td style="color: var(--text-secondary); font-size: 0.85rem; font-weight: 500;">{{ formatDate(t.date) }}</td>
+                  <td>
+                    <span class="badge" :class="getBadgeClass(t.type)" style="font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;">
+                      {{ getTypeText(t.type) }}
+                    </span>
+                  </td>
+                  <td style="font-size: 0.85rem; color: var(--text-secondary);">{{ t.notes || t.symbol }}</td>
+                  <td style="text-align: right; font-weight: 700; font-family: var(--font-display);" :style="{ color: getTransactionColor(t.type) }">
+                    {{ getTransactionSign(t.type) }}${{ formatNumber(t.price) }}
+                    <div style="font-size: 0.7rem; color: var(--text-muted); font-weight: 500;">≈ ฿{{ formatNumber(t.price * exchangeRate) }}</div>
+                  </td>
+                  <td style="text-align: center;">
+                    <button @click="deleteTransaction(t.id)" class="btn btn-sm btn-danger" style="padding: 4px 10px; font-size: 0.75rem; border-radius: 8px; font-weight: 700;">
+                      🗑️ ลบ
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div v-else style="text-align: center; color: var(--text-muted); padding: 2rem 1rem;">
+            <span style="font-size: 1.75rem;">💵</span>
+            <p style="margin-top: 8px; font-size: 0.9rem;">ยังไม่มีรายการโอนเงินสดเข้า/ออก</p>
+          </div>
+        </div>
+
         <!-- Doughnut Allocation Chart Card -->
         <div class="glass-card" style="padding: 1.75rem; border-radius: 24px; border: 1px solid var(--border-color); background: var(--bg-card); box-shadow: var(--shadow-md);" v-show="portfolioData.holdings && portfolioData.holdings.length > 0">
           <h3 style="font-family: var(--font-display); font-weight: 700; margin-bottom: 1.25rem; display: flex; align-items: center; gap: 8px;">
@@ -385,8 +431,8 @@
                   </div>
                   <div style="font-size: 0.65rem; color: var(--text-muted);">{{ formatDate(t.date) }}</div>
                 </div>
-                <button @click="deleteTransaction(t.id)" style="background: none; border: none; color: var(--color-danger); cursor: pointer; padding: 2px; font-size: 0.75rem;" title="ลบ">
-                  🗑️
+                <button @click="deleteTransaction(t.id)" class="btn btn-sm btn-danger" style="padding: 4px 8px; border-radius: 6px; font-size: 0.7rem; font-weight: 700;" title="ลบรายการนี้">
+                  🗑️ ลบ
                 </button>
               </div>
             </div>
@@ -550,6 +596,11 @@ export default {
     // Filter only stock transactions for the holdings list
     const stockTransactions = computed(() => {
       return transactions.value.filter(t => t.type === 'BUY' || t.type === 'SELL');
+    });
+
+    // Filter only cash deposit/withdraw transactions
+    const cashTransactions = computed(() => {
+      return transactions.value.filter(t => t.type === 'DEPOSIT' || t.type === 'WITHDRAW');
     });
 
     // Event handlers for auto-calculating fields
@@ -814,9 +865,13 @@ export default {
         });
         if (res.ok) {
           fetchData();
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          alert(errData.error || 'เกิดข้อผิดพลาดในการลบรายการธุรกรรม');
         }
       } catch (err) {
         console.error('Error deleting transaction:', err);
+        alert('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อลบรายการได้');
       }
     };
 
@@ -1136,6 +1191,7 @@ export default {
       portfolioData,
       transactions,
       stockTransactions,
+      cashTransactions,
       form,
       cashForm,
       nativeDatePicker,
