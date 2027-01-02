@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const db = require('./db');
@@ -9,7 +11,11 @@ app.use(cors());
 app.use(express.json());
 
 app.get('/api/version', (req, res) => {
-  res.json({ version: '1.1.0-pg', date: '2026-12-25T21:10:00' });
+  res.json({
+    version: db.isSqlite ? '1.2.0-offline-sqlite' : '1.2.0-pg',
+    mode: db.isSqlite ? 'offline-sqlite' : 'online-postgres',
+    date: '2027-01-02T11:40:00',
+  });
 });
 
 // Log requests
@@ -35,6 +41,16 @@ const handleError = (res, err, status = 500) => {
 const getUserId = (req) => {
   return parseInt(req.headers['x-user-id'] || '1', 10);
 };
+
+const monthRangeCondition = (idx) => {
+  if (db.isSqlite) {
+    return `date >= $${idx} AND date < date($${idx}, '+1 month')`;
+  }
+  return `date >= $${idx}::date AND date < ($${idx}::date + INTERVAL '1 month')`;
+};
+
+const dateCompareExpr = (idx) => (db.isSqlite ? `$${idx}` : `$${idx}::date`);
+const searchOperator = () => (db.isSqlite ? 'LIKE' : 'ILIKE');
 
 const DEFAULT_CATEGORIES = [
   // Income
@@ -88,10 +104,10 @@ app.post('/api/auth/login', async (req, res) => {
 
     // Auto-seed categories if they don't have any
     const { rows: check } = await db.query(
-      'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
+      'SELECT COUNT(*) AS count FROM categories WHERE user_id = $1',
       [user.id]
     );
-    if (check[0].count === 0) {
+    if (parseInt(check[0].count, 10) === 0) {
       await seedDefaultCategories(user.id);
     }
 
@@ -107,13 +123,14 @@ app.post('/api/auth/login', async (req, res) => {
 app.get('/api/user/profile', async (req, res) => {
   try {
     const userId = getUserId(req);
-    const { rows } = await db.query(
-      `SELECT id, username,
-              TO_CHAR(allowance_start_date, 'YYYY-MM-DD') AS allowance_start_date,
-              TO_CHAR(allowance_target_date, 'YYYY-MM-DD') AS allowance_target_date
-       FROM users WHERE id = $1`,
-      [userId]
-    );
+    const sql = db.isSqlite
+      ? `SELECT id, username, allowance_start_date, allowance_target_date FROM users WHERE id = $1`
+      : `SELECT id, username,
+                TO_CHAR(allowance_start_date, 'YYYY-MM-DD') AS allowance_start_date,
+                TO_CHAR(allowance_target_date, 'YYYY-MM-DD') AS allowance_target_date
+         FROM users WHERE id = $1`;
+
+    const { rows } = await db.query(sql, [userId]);
     if (rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
@@ -165,10 +182,10 @@ app.get('/api/categories', async (req, res) => {
     const userId = getUserId(req);
 
     const { rows: check } = await db.query(
-      'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
+      'SELECT COUNT(*) AS count FROM categories WHERE user_id = $1',
       [userId]
     );
-    if (check[0].count === 0) {
+    if (parseInt(check[0].count, 10) === 0) {
       await seedDefaultCategories(userId);
     }
 
@@ -216,10 +233,10 @@ app.delete('/api/categories/:id', async (req, res) => {
     const catName = cats[0].name;
 
     const { rows: txs } = await db.query(
-      'SELECT COUNT(*)::int AS count FROM transactions WHERE category = $1 AND user_id = $2',
+      'SELECT COUNT(*) AS count FROM transactions WHERE category = $1 AND user_id = $2',
       [catName, userId]
     );
-    if (txs[0].count > 0) {
+    if (parseInt(txs[0].count, 10) > 0) {
       return res.status(400).json({
         error: 'ไม่สามารถลบหมวดหมู่นี้ได้ เนื่องจากมีรายการธุรกรรมบันทึกไว้ในหมวดหมู่นี้อยู่',
       });
@@ -295,16 +312,15 @@ app.get('/api/transactions', async (req, res) => {
 
     if (month) {
       params.push(`${month}-01`);
-      const idx = params.length;
-      query += ` AND date >= $${idx}::date AND date < ($${idx}::date + INTERVAL '1 month')`;
+      query += ` AND ${monthRangeCondition(params.length)}`;
     } else {
       if (startDate) {
         params.push(startDate);
-        query += ` AND date >= $${params.length}::date`;
+        query += ` AND date >= ${dateCompareExpr(params.length)}`;
       }
       if (endDate) {
         params.push(endDate);
-        query += ` AND date <= $${params.length}::date`;
+        query += ` AND date <= ${dateCompareExpr(params.length)}`;
       }
     }
     if (type) {
@@ -318,7 +334,8 @@ app.get('/api/transactions', async (req, res) => {
     if (search) {
       params.push(`%${search}%`);
       const idx = params.length;
-      query += ` AND (description ILIKE $${idx} OR category ILIKE $${idx})`;
+      const op = searchOperator();
+      query += ` AND (description ${op} $${idx} OR category ${op} $${idx})`;
     }
 
     query += ' ORDER BY date DESC, id DESC';
@@ -482,20 +499,21 @@ app.get('/api/summary', async (req, res) => {
     }
 
     const startDate = `${month}-01`;
+    const rangeCond = monthRangeCondition(1);
 
     const { rows: totals } = await db.query(
       `SELECT
         SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) AS "totalIncome",
         SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) AS "totalExpense"
        FROM transactions
-       WHERE date >= $1::date AND date < ($1::date + INTERVAL '1 month') AND user_id = $2`,
+       WHERE ${rangeCond} AND user_id = $2`,
       [startDate, userId]
     );
 
     const { rows: categoryBreakdown } = await db.query(
       `SELECT category, SUM(amount) AS amount, '#6B7280' AS color
        FROM transactions
-       WHERE date >= $1::date AND date < ($1::date + INTERVAL '1 month') AND type = 'expense' AND user_id = $2
+       WHERE ${rangeCond} AND type = 'expense' AND user_id = $2
        GROUP BY category`,
       [startDate, userId]
     );
@@ -541,120 +559,206 @@ app.get('/api/summary', async (req, res) => {
 let tablesInitialized = false;
 let initPromise = null;
 
+async function initSqliteTables() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
+        color TEXT NOT NULL,
+        icon TEXT NOT NULL,
+        user_id INTEGER DEFAULT 1,
+        UNIQUE (user_id, name, type)
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        date TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
+        category TEXT NOT NULL,
+        amount REAL NOT NULL,
+        description TEXT,
+        user_id INTEGER DEFAULT 1,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS budgets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL,
+        amount REAL NOT NULL,
+        month TEXT NOT NULL,
+        user_id INTEGER DEFAULT 1,
+        UNIQUE (user_id, category, month)
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password TEXT NOT NULL,
+        allowance_start_date TEXT DEFAULT NULL,
+        allowance_target_date TEXT DEFAULT NULL
+    )
+  `);
+
+  await db.query(`
+    INSERT INTO users (id, username, password) VALUES
+    (1, 'oat', '123'),
+    (2, 'beem', '123')
+    ON CONFLICT (username) DO NOTHING
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS investments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        date TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW')),
+        shares REAL NOT NULL,
+        price REAL NOT NULL,
+        commission REAL DEFAULT 0,
+        notes TEXT,
+        user_id INTEGER DEFAULT 1
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS stock_prices (
+        symbol TEXT PRIMARY KEY,
+        current_price REAL NOT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+async function initPostgresTables() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS categories (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(50) NOT NULL,
+        type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
+        color VARCHAR(7) NOT NULL,
+        icon VARCHAR(30) NOT NULL,
+        user_id INT DEFAULT 1,
+        UNIQUE (user_id, name, type)
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS transactions (
+        id SERIAL PRIMARY KEY,
+        date DATE NOT NULL,
+        type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
+        category VARCHAR(50) NOT NULL,
+        amount DECIMAL(10, 2) NOT NULL,
+        description VARCHAR(255),
+        user_id INT DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS budgets (
+        id SERIAL PRIMARY KEY,
+        category VARCHAR(50) NOT NULL,
+        amount DECIMAL(10, 2) NOT NULL,
+        month VARCHAR(7) NOT NULL,
+        user_id INT DEFAULT 1,
+        UNIQUE (user_id, category, month)
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(50) NOT NULL UNIQUE,
+        password VARCHAR(100) NOT NULL,
+        allowance_start_date DATE DEFAULT NULL,
+        allowance_target_date DATE DEFAULT NULL
+    )
+  `);
+
+  await db.query(`
+    INSERT INTO users (id, username, password) VALUES
+    (1, 'oat', '123'),
+    (2, 'beem', '123')
+    ON CONFLICT (username) DO NOTHING
+  `);
+
+  await db.query(`
+    SELECT setval(
+      pg_get_serial_sequence('users', 'id'),
+      COALESCE((SELECT MAX(id) FROM users), 1)
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS investments (
+        id SERIAL PRIMARY KEY,
+        date DATE NOT NULL,
+        symbol VARCHAR(15) NOT NULL,
+        type VARCHAR(10) NOT NULL CHECK (type IN ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW')),
+        shares DECIMAL(16, 7) NOT NULL,
+        price DECIMAL(16, 6) NOT NULL,
+        commission DECIMAL(10, 2) DEFAULT 0,
+        notes VARCHAR(255),
+        user_id INT DEFAULT 1
+    )
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS stock_prices (
+        symbol VARCHAR(15) PRIMARY KEY,
+        current_price DECIMAL(16, 6) NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  const tablesWithUserId = ['categories', 'budgets', 'transactions', 'investments'];
+  for (const table of tablesWithUserId) {
+    await db.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS user_id INT DEFAULT 1`);
+  }
+  await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_start_date DATE DEFAULT NULL');
+  await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_target_date DATE DEFAULT NULL');
+}
+
 async function initTables() {
   if (tablesInitialized) return;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
     try {
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS categories (
-          id SERIAL PRIMARY KEY,
-          name VARCHAR(50) NOT NULL,
-          type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
-          color VARCHAR(7) NOT NULL,
-          icon VARCHAR(30) NOT NULL,
-          user_id INT DEFAULT 1,
-          UNIQUE (user_id, name, type)
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS transactions (
-          id SERIAL PRIMARY KEY,
-          date DATE NOT NULL,
-          type VARCHAR(10) NOT NULL CHECK (type IN ('income', 'expense')),
-          category VARCHAR(50) NOT NULL,
-          amount DECIMAL(10, 2) NOT NULL,
-          description VARCHAR(255),
-          user_id INT DEFAULT 1,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS budgets (
-          id SERIAL PRIMARY KEY,
-          category VARCHAR(50) NOT NULL,
-          amount DECIMAL(10, 2) NOT NULL,
-          month VARCHAR(7) NOT NULL,
-          user_id INT DEFAULT 1,
-          UNIQUE (user_id, category, month)
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS users (
-          id SERIAL PRIMARY KEY,
-          username VARCHAR(50) NOT NULL UNIQUE,
-          password VARCHAR(100) NOT NULL,
-          allowance_start_date DATE DEFAULT NULL,
-          allowance_target_date DATE DEFAULT NULL
-      )
-    `);
-
-    await db.query(`
-      INSERT INTO users (id, username, password) VALUES
-      (1, 'oat', '123'),
-      (2, 'beem', '123')
-      ON CONFLICT (username) DO NOTHING
-    `);
-
-    await db.query(`
-      SELECT setval(
-        pg_get_serial_sequence('users', 'id'),
-        COALESCE((SELECT MAX(id) FROM users), 1)
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS investments (
-          id SERIAL PRIMARY KEY,
-          date DATE NOT NULL,
-          symbol VARCHAR(15) NOT NULL,
-          type VARCHAR(10) NOT NULL CHECK (type IN ('BUY', 'SELL', 'DEPOSIT', 'WITHDRAW')),
-          shares DECIMAL(16, 7) NOT NULL,
-          price DECIMAL(16, 6) NOT NULL,
-          commission DECIMAL(10, 2) DEFAULT 0,
-          notes VARCHAR(255),
-          user_id INT DEFAULT 1
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS stock_prices (
-          symbol VARCHAR(15) PRIMARY KEY,
-          current_price DECIMAL(16, 6) NOT NULL,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-
-    // Backfill columns if tables already existed from an older schema
-    const tablesWithUserId = ['categories', 'budgets', 'transactions', 'investments'];
-    for (const table of tablesWithUserId) {
-      await db.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS user_id INT DEFAULT 1`);
-    }
-    await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_start_date DATE DEFAULT NULL');
-    await db.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS allowance_target_date DATE DEFAULT NULL');
-
-    // Seed default categories for default users if empty
-    for (const uid of [1, 2]) {
-      const { rows: check } = await db.query(
-        'SELECT COUNT(*)::int AS count FROM categories WHERE user_id = $1',
-        [uid]
-      );
-      if (check[0].count === 0) {
-        await seedDefaultCategories(uid);
+      if (db.isSqlite) {
+        await initSqliteTables();
+      } else {
+        await initPostgresTables();
       }
-    }
 
-    tablesInitialized = true;
-    console.log('PostgreSQL database migration and tables check completed successfully.');
-  } catch (err) {
-    console.error('Error during initTables:', err);
-  } finally {
-    initPromise = null;
-  }
+      // Seed default categories for default users if empty
+      for (const uid of [1, 2]) {
+        const { rows: check } = await db.query(
+          'SELECT COUNT(*) AS count FROM categories WHERE user_id = $1',
+          [uid]
+        );
+        if (parseInt(check[0].count, 10) === 0) {
+          await seedDefaultCategories(uid);
+        }
+      }
+
+      tablesInitialized = true;
+      console.log(
+        `${db.isSqlite ? 'SQLite' : 'PostgreSQL'} database migration and tables check completed successfully.`
+      );
+    } catch (err) {
+      console.error('Error during initTables:', err);
+    } finally {
+      initPromise = null;
+    }
   })();
 
   return initPromise;
@@ -845,13 +949,23 @@ app.get('/api/investments/portfolio', async (req, res) => {
   }
 });
 
+// Serve built frontend static files in Offline / Standalone mode
+const frontendDistDir = path.join(__dirname, '..', 'frontend', 'dist');
+if ((process.env.SERVE_STATIC === 'true' || db.isSqlite) && fs.existsSync(frontendDistDir)) {
+  app.use(express.static(frontendDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(frontendDistDir, 'index.html'));
+  });
+}
+
 async function startServer() {
   const connected = await db.checkConnection(2, 2000);
   if (connected) {
     await initTables();
   }
   app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
+    console.log(`Server is running on port ${PORT} (${db.isSqlite ? 'Offline SQLite' : 'PostgreSQL'})`);
   });
 }
 
